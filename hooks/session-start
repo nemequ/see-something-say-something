@@ -1,0 +1,6 @@
+#!/bin/sh
+# Printed into each session. A skill is loaded only when something calls it
+# to mind, and the moment of noticing is when an agent is busy elsewhere.
+cat <<'TEXT'
+If you notice something off that is not part of your current task, however small or uncertain, don't fix it, investigate it or drop it: use the standalone see-something-say-something skill and its bundled scripts/s4 (Beads) to file what you saw in the owning checkout, then resume your task. Report urgent harm immediately and keep secrets out of the queue. If your own change caused it, or the task can't be done right without it, it is part of the task: fix it now.
+TEXT

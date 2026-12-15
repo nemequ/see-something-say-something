@@ -1,0 +1,369 @@
+#!/bin/sh
+# s4: a repository's queue of things noticed outside the task at hand,
+# kept in beads (bd). POSIX sh; needs git and bd 1.4 or newer.
+#
+# An item's state is its beads status. The reason for each move is a beads
+# comment, never notes or metadata: when two clones change one item, beads
+# merges statuses and comments, but halts every later sync on a conflict in
+# notes or metadata.
+#
+# A project that keeps its own issues in beads has one database for both. Its
+# S4 items carry the label s4, and their statuses are in beads' "frozen"
+# category, which keeps them out of the project's `bd list` and `bd ready`.
+# shellcheck disable=SC2086 # $only is one option or none
+set -u
+
+usage() {
+  cat <<'USAGE'
+usage: s4 VERB [-C DIR] ...
+
+  s4 file -t TITLE [-]        file an item; prints its id and nothing else.
+                              With -, the body is read from stdin.
+  s4 list [--filed|--triaged|--backlog|--all]
+                              oldest first; default filed and triaged
+  s4 show ID
+  s4 search TEXT
+
+  s4 claim ID [--as NAME]     say you are working on it (default: git user.name)
+  s4 triage ID -m NOTE [-p high|medium|low]        it is real; here is why
+  s4 backlog ID -m REASON     real, but not now    (from triaged)
+  s4 close ID --reason fixed|rejected|obsolete|duplicate|superseded
+              [--other ID] -m EVIDENCE
+                              duplicate and superseded name the other item
+
+  s4 check                    verify the installed bd version
+  s4 init                     make this repository's queue
+  s4 sync                     exchange items with the shared remote
+
+-C DIR acts on the repository DIR is in. Every worktree shares one queue.
+The first `s4 sync` shares the queue; after that, every change is synced as it
+is made. .s4.yaml in the main checkout may set `remote: URL` (default: git's
+origin) and `sync: manual` (share only when `s4 sync` is run; default: auto).
+
+Exit: 0 done; 1 git or bd failed, or there is no queue; 2 the call was
+wrong or the item's state does not allow it, and nothing was changed.
+USAGE
+}
+
+die() { echo "s4: $*" >&2; exit 1; }
+wrong() { echo "s4: $*" >&2; exit 2; }
+warn() { echo "s4: $*" >&2; }
+
+unset BEADS_DIR BEADS_DB
+BD_DISABLE_METRICS=1 BD_NON_INTERACTIVE=1
+export BD_DISABLE_METRICS BD_NON_INTERACTIVE
+
+# --- the repository and its settings ---------------------------------------
+
+# find_repo DIR: enter the main checkout, which holds the queue.
+find_repo() {
+  head=$(git -C "$1" rev-parse HEAD 2>/dev/null) || head=''
+  branch=$(git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=''
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
+    die "$1 is not in a git repository"
+  cd "$(dirname "$common")" || exit 1
+}
+
+check_bd() {
+  command -v bd >/dev/null 2>&1 ||
+    die "bd (beads) is not on PATH; install version 1.4 or newer: https://github.com/gastownhall/beads"
+  v=$(bd version 2>/dev/null | sed -n 's/^bd version v\{0,1\}\([0-9][0-9.]*\).*/\1/p')
+  major=${v%%.*}; rest=${v#*.}; minor=${rest%%.*}
+  case $major.$minor in *[!0-9.]* | .* | *.) die "cannot tell which version of bd this is; s4 needs 1.4 or newer" ;; esac
+  if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 4 ]; }; then
+    die "bd $v is too old: s4 needs 1.4 or newer"
+  fi
+}
+
+# read_config: sets $remote and $sync from .s4.yaml's flat `key: value` lines.
+read_config() {
+  remote='' sync=auto
+  if [ -f .s4.yaml ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=$(printf '%s\n' "$line" | sed 's/[[:space:]]#.*//; s/^#.*//; s/[[:space:]]*$//')
+      value=$(printf '%s\n' "$line" | sed "s/^[a-z]*:[[:space:]]*//; s/^[\"']//; s/[\"']\$//")
+      case $line in
+        '') ;;
+        remote:*) remote=$value ;;
+        sync:*) sync=$value ;;
+        *) die ".s4.yaml: unknown setting: $line" ;;
+      esac
+    done <.s4.yaml
+  fi
+  case $sync in auto | manual) ;; *) die ".s4.yaml: sync is auto or manual, not $sync" ;; esac
+  set_remote=$remote
+  [ -n "$remote" ] || remote=$(git remote get-url origin 2>/dev/null) || remote=''
+}
+
+# --- the queue -------------------------------------------------------------
+
+remote_has_queue() { # fails the program if the remote cannot be asked
+  [ -n "$remote" ] || return 1
+  refs=$(git ls-remote "$remote" refs/dolt/data) || die "cannot reach $remote to look for a shared queue"
+  [ -n "$refs" ]
+}
+
+# look: learn whose database this is. Sets $only, the filter that picks out
+# S4 items. A database of our own needs none, and may hold items from before
+# they were labelled. Fails if there is no database.
+look() {
+  if ! prefix=$(bd config get issue_prefix 2>/dev/null) || [ -z "$prefix" ]; then
+    error=$(bd config get issue_prefix 2>&1)
+    case $error in *'schema version mismatch'* | *'schema skew check'*)
+      die "this queue was last written by a newer bd than yours ($v); everyone who shares a queue needs the same version, so upgrade bd" ;;
+    esac
+    # A local embedded database can be inaccessible in a read-only sandbox.
+    # Fetching a remote cannot repair it and hides the actual error.
+    [ ! -d .beads/embeddeddolt ] || die "cannot open local queue: $error"
+    return 1
+  fi
+  if [ "$prefix" = s4 ]; then only=''; return 0; fi
+  only='--label=s4'
+  [ -z "$set_remote" ] || die ".s4.yaml sets a remote, but this project keeps its own issues in beads, and S4 items are shared wherever those are; remove the setting"
+}
+
+# add_states: register S4's statuses, keeping any the project has.
+add_states() {
+  states=$(bd config get status.custom 2>/dev/null) || states=''
+  case $states in *'(not set)'*) states='' ;; esac
+  had=$states
+  for state in filed triaged backlog; do
+    case ",$states," in *",$state,"* | *",$state:"*) ;; *) states=${states:+$states,}$state:frozen ;; esac
+  done
+  [ "$states" = "$had" ] || log=$(bd config set status.custom "$states" 2>&1) || die "bd config: $log"
+}
+
+has_states() {
+  case ",$(bd config get status.custom 2>/dev/null)," in *,filed,* | *,filed:*) ;; *) return 1 ;; esac
+}
+
+# fetch_queue: copy the shared queue into a checkout that has none.
+fetch_queue() {
+  if [ -d .beads ]; then # the project commits its beads settings
+    chmod 700 .beads # git does not keep this, and bd warns without it
+    git config beads.role >/dev/null || git config beads.role maintainer
+    log=$(bd bootstrap --yes 2>&1) || die "could not copy the project's beads database: $log"
+    git config s4.shared "$remote"
+    look || die "could not read the project's beads database"
+    return 0
+  fi
+  mkdir -m 700 .beads || exit 1
+  printf 'no-git-ops: true\nsync:\n    remote: "%s"\n' "$remote" >.beads/config.yaml
+  exclude=$common/info/exclude; mkdir -p "$common/info"
+  for p in .beads/ '*.gate.lock*'; do
+    grep -qxF -e "$p" "$exclude" 2>/dev/null || printf '%s\n' "$p" >>"$exclude"
+  done
+  git config beads.role >/dev/null || git config beads.role maintainer
+  if ! log=$(bd bootstrap --yes 2>&1); then
+    rm -rf .beads; die "could not copy the queue from $remote: $log"
+  fi
+  git config s4.shared "$remote"
+  look || die "could not read the queue copied from $remote"
+}
+
+# find_queue: open the database, fetching it if only the remote has it.
+find_queue() {
+  if [ -d .beads ] && look; then return 0; fi
+  if remote_has_queue; then fetch_queue; return 0; fi
+  [ ! -d .beads ] || die "this project uses beads, but this clone has no copy of its database; see \`bd bootstrap\`"
+  return 1
+}
+
+open_queue() {
+  { find_queue && has_states; } || die "this repository has no queue; \`s4 init\` makes one"
+}
+
+sync_queue() {
+  [ -n "$remote" ] || { warn "nowhere to sync: no git origin, and no remote in .s4.yaml"; return 1; }
+  has_origin=no
+  if bd dolt remote list 2>/dev/null | grep -q '^origin[[:space:]]'; then has_origin=yes; fi
+  # The project chooses where its own database goes; ours follows .s4.yaml.
+  if [ -z "$only" ] && [ $has_origin = yes ] && [ "$(git config s4.shared)" != "$remote" ]; then
+    bd dolt remote remove origin >/dev/null || return 1
+    has_origin=no
+  fi
+  if [ $has_origin = no ]; then
+    bd dolt remote add origin "$remote" --allow-git-origin >/dev/null || return 1
+  fi
+  refs=$(git ls-remote "$remote" refs/dolt/data) || return 1
+  if [ -n "$refs" ]; then log=$(bd sync 2>&1); else log=$(bd dolt push 2>&1); fi
+  code=$?
+  if [ $code = 0 ]; then git config s4.shared "$remote"; return 0; fi
+  printf '%s\n' "$log" >&2
+  [ $code != 2 ] || warn "two copies changed one item in a way beads cannot merge; see \"A stuck sync\" in setup.md"
+  return 1
+}
+
+# auto: whether to sync around a change. The first `s4 sync` is the choice to
+# publish the queue, and it holds only for the place it was made for.
+auto() {
+  [ "$sync" = auto ] && shared=$(git config s4.shared) || return 1
+  [ "$shared" != "$remote" ] || return 0
+  [ "$1" = before ] || warn "recorded here, but not shared: the queue was shared at $shared, and the remote is now ${remote:-unset}; run \`s4 sync\` to share it there"
+  return 1
+}
+before_change() { ! auto before || sync_queue || warn "could not sync first; working from the local copy"; }
+after_change() { ! auto after || sync_queue || warn "recorded here, but not shared yet; run \`s4 sync\` later"; }
+
+known() {
+  case $(bd list --all --id "$1" $only --json 2>/dev/null) in *'"id"'*) ;; *) wrong "no item $1" ;; esac
+}
+
+# move ID NEW "FROM..." [bd flags]: change state only from one of FROM.
+move() {
+  id=$1 new=$2 from=$3; shift 3
+  for state in $from; do
+    log=$(bd update "$id" -s "$new" --if-status "$state" "$@" 2>&1); code=$?
+    case $code in 0) return ;; 13) ;; *) die "bd: $log" ;; esac
+  done
+  wrong "$id cannot become $new: it must be one of: $from"
+}
+
+note() { bd comment "$1" "$2" >/dev/null || die "$1 changed state, but its note was not recorded: $2"; }
+
+if [ "$#" -eq 1 ] && [ "$1" = check ]; then
+  check_bd
+  exit 0
+fi
+
+# --- arguments -------------------------------------------------------------
+
+[ $# -gt 0 ] || { usage >&2; exit 2; }
+verb=$1; shift
+case $verb in
+  help | -h | --help) usage; exit 0 ;;
+  file) allowed=' -C -t - ' want=0 ;;
+  list) allowed=' -C --filed --triaged --backlog --all ' want=0 ;;
+  show) allowed=' -C ' want=1 ;;
+  search) allowed=' -C ' want=1 ;;
+  claim) allowed=' -C --as ' want=1 ;;
+  triage) allowed=' -C -m -p ' want=1 ;;
+  backlog) allowed=' -C -m ' want=1 ;;
+  close) allowed=' -C -m --reason --other ' want=1 ;;
+  init | sync) allowed=' -C ' want=0 ;;
+  *) wrong "unknown verb $verb; try \`s4 help\`" ;;
+esac
+
+dir=. title='' body=no which=filed,triaged who='' text='' priority=''
+reason='' other='' item='' got=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -*)
+      case $allowed in *" $1 "*) ;; *) wrong "$verb does not take $1" ;; esac
+      case $1 in
+        -) body=yes; shift; continue ;;
+        --all) which=all; shift; continue ;;
+        --filed | --triaged | --backlog) which=${1#--}; shift; continue ;;
+      esac
+      if [ $# -lt 2 ] || [ -z "$2" ]; then wrong "$1 needs a value"; fi
+      case $1 in
+        -C) dir=$2 ;;
+        -t) title=$2 ;;
+        -m) text=$2 ;;
+        -p) priority=$2 ;;
+        --as) who=$2 ;;
+        --reason) reason=$2 ;;
+        --other) other=$2 ;;
+      esac
+      shift 2
+      ;;
+    *) item=$1 got=$((got + 1)); shift ;;
+  esac
+done
+if [ $got != $want ] || { [ $want = 1 ] && [ -z "$item" ]; }; then
+  wrong "$verb takes $want argument(s), got $got; try \`s4 help\`"
+fi
+
+case $verb in
+  file) [ -n "$title" ] || wrong "file needs -t TITLE" ;;
+  triage | backlog | close) [ -n "$text" ] || wrong "$verb needs -m, the reason for it" ;;
+esac
+case $priority in
+  '') ;;
+  high) priority=1 ;; medium) priority=2 ;; low) priority=3 ;;
+  *) wrong "-p is high, medium or low" ;;
+esac
+if [ "$verb" = close ]; then
+  case $reason in
+    fixed | rejected | obsolete) [ -z "$other" ] || wrong "--other goes with duplicate or superseded" ;;
+    duplicate | superseded) [ -n "$other" ] || wrong "$reason needs --other ID" ;;
+    *) wrong "--reason is fixed, rejected, obsolete, duplicate or superseded" ;;
+  esac
+fi
+
+# --- the verbs -------------------------------------------------------------
+
+[ "$body" = no ] || body_text=$(cat)
+find_repo "$dir"
+read_config
+check_bd
+
+if [ "$verb" = init ]; then
+  if ! find_queue; then
+    log=$(bd init --stealth --skip-agents -p s4 2>&1) || { rm -rf .beads; die "bd init: $log"; }
+  fi
+  add_states
+  exit 0
+fi
+
+open_queue
+case $verb in
+  file)
+    desc=''
+    [ "$body" = no ] || desc="$body_text
+
+"
+    desc="${desc}filed-at: ${head:-no commit yet}${branch:+ ($branch)}"
+    bd create "$title" -s filed -l s4 --description "$desc" --silent || die "nothing was filed"
+    after_change
+    ;;
+  list)
+    if [ "$which" = all ]; then bd list --all $only --sort created --reverse
+    else bd list --status "$which" $only --sort created --reverse --limit 0
+    fi
+    ;;
+  show)
+    known "$item"
+    # bd's agent mode prints text as filed; otherwise it renders Markdown
+    # and drops the backticks from code.
+    BD_AGENT_MODE=1 bd show "$item"
+    ;;
+  search) bd search "$item" $only ;;
+  claim)
+    [ -n "$who" ] || who=$(git config user.name) || wrong "claim needs --as NAME: git has no user.name"
+    before_change
+    known "$item"
+    log=$(bd update "$item" --assignee "$who" --if-assignee '' 2>&1); code=$?
+    if [ $code = 13 ]; then
+      log=$(bd update "$item" --assignee "$who" --if-assignee "$who" 2>&1); code=$?
+      [ $code != 13 ] || wrong "$item is already claimed by someone else; \`s4 show $item\` names them"
+    fi
+    [ $code = 0 ] || die "bd: $log"
+    after_change
+    ;;
+  triage)
+    before_change
+    known "$item"
+    if [ -n "$priority" ]; then move "$item" triaged "filed backlog" --assignee '' -p "$priority"
+    else move "$item" triaged "filed backlog" --assignee ''
+    fi
+    note "$item" "triaged: $text"
+    after_change
+    ;;
+  backlog)
+    before_change
+    known "$item"
+    move "$item" backlog triaged --assignee ''
+    note "$item" "backlog: $text"
+    after_change
+    ;;
+  close)
+    before_change
+    known "$item"
+    [ -z "$other" ] || known "$other"
+    move "$item" closed "filed triaged backlog" --force
+    note "$item" "$reason${other:+ ($other)}: $text"
+    after_change
+    ;;
+  sync) sync_queue || exit 1 ;;
+esac

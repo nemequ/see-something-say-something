@@ -1,0 +1,7 @@
+{
+  "name": "see-something-say-something",
+  "version": "0.1.0",
+  "description": "Agents file what they notice outside their task instead of fixing it or forgetting it, in a queue a team can share through git.",
+  "author": { "name": "Evan Nemerson" },
+  "license": "MIT"
+}
