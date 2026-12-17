@@ -77,6 +77,18 @@ for path in (claude / 'settings.json', codex / 'hooks.json'):
     writes[path] = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
 
 for path in (home / 'AGENTS.md', home / 'CLAUDE.md', codex / 'AGENTS.md', claude / 'CLAUDE.md'):
+    if path.is_symlink():
+        # The target may be a file a whole team shares. Leave it alone, and
+        # speak up only if the line is missing (or, on removal, still there).
+        try:
+            present = marker in path.read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError):
+            present = False
+        if present == remove:
+            print(f'Skipping {path}: it is a symlink, and its target may be shared. '
+                  + ('Its target still has the S4 line; remove that by hand.' if remove else
+                     'The session-start hook still gives the reminder.'), file=sys.stderr)
+        continue
     raw = check(path)
     if remove:
         new = ''.join(x for x in raw.splitlines(True) if x.rstrip('\r\n') != line)

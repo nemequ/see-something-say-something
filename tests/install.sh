@@ -42,6 +42,46 @@ assert json.loads((home/'.codex/hooks.json').read_text()) == {}
 assert json.loads((home/'.claude/settings.json').read_text()) == {
  'model':'keep','hooks':{'SessionStart':[{'hooks':[{'type':'command','command':'echo existing'}]}]}}
 PY
+# An instruction file that is a symlink may be shared: never write through it,
+# and don't let it stop the rest, either way.
+mkdir "$tmp/shared"
+echo 'team file' >"$tmp/shared/CLAUDE.md"
+rm -f "$HOME/CLAUDE.md"
+ln -s "$tmp/shared/CLAUDE.md" "$HOME/CLAUDE.md"
+./install.sh >/dev/null 2>"$tmp/err"
+grep -q "Skipping $HOME/CLAUDE.md" "$tmp/err"
+[ -L "$HOME/CLAUDE.md" ]
+[ "$(cat "$tmp/shared/CLAUDE.md")" = 'team file' ]
+grep -q 'S4 standalone' "$HOME/AGENTS.md"
+grep -q session-start "$HOME/.claude/settings.json"
+[ -L "$HOME/.claude/skills/see-something-say-something" ]
+./install.sh --uninstall >/dev/null 2>"$tmp/err"
+[ ! -s "$tmp/err" ] # nothing of ours in the shared file, so nothing to say
+[ -L "$HOME/CLAUDE.md" ]
+[ "$(cat "$tmp/shared/CLAUDE.md")" = 'team file' ]
+[ "$(cat "$HOME/AGENTS.md")" = 'keep this' ]
+[ ! -L "$HOME/.claude/skills/see-something-say-something" ]
+# A line someone put in the shared file by hand: install is satisfied,
+# uninstall says it is still there.
+echo '<!-- S4 standalone --> by hand' >>"$tmp/shared/CLAUDE.md"
+./install.sh >/dev/null 2>"$tmp/err"
+if grep -q Skipping "$tmp/err"; then exit 1; fi
+./install.sh --uninstall >/dev/null 2>"$tmp/err"
+grep -q "Skipping $HOME/CLAUDE.md" "$tmp/err"
+grep -q 'by hand' "$tmp/shared/CLAUDE.md"
+# A link to nothing is skipped too, not followed.
+rm "$tmp/shared/CLAUDE.md"
+./install.sh >/dev/null 2>&1
+[ ! -e "$tmp/shared/CLAUDE.md" ]
+./install.sh --uninstall >/dev/null
+rm "$HOME/CLAUDE.md"
+# A symlinked settings file still stops everything: without the hook there is
+# no reminder, so a partial install would look like it worked.
+mv "$HOME/.claude/settings.json" "$tmp/shared/settings.json"
+ln -s "$tmp/shared/settings.json" "$HOME/.claude/settings.json"
+if ./install.sh 2>/dev/null; then exit 1; fi
+[ ! -e "$HOME/.claude/skills/see-something-say-something" ]
+rm "$HOME/.claude/settings.json"
 mkdir "$HOME/.agents/skills/see-something-say-something"
 if ./install.sh 2>/dev/null; then exit 1; fi
 echo 'ok   installer'

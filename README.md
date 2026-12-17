@@ -98,6 +98,9 @@ merges a SessionStart hook into `~/.claude/settings.json` and
 `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md`. It respects `CODEX_HOME` and
 `CLAUDE_CONFIG_DIR`. Run `./install.sh --uninstall` from the same checkout to
 remove the links, matching hooks and instructions. Empty files may remain.
+Both skip an instruction file that is a symlink, because its target may be
+shared with people who don't use S4, and say so if that leaves the line
+missing or still there. The SessionStart hook gives the reminder either way.
 
 Choose one installation method. If Bran already provides S4, check that
 your agent selects the standalone skill with `scripts/s4` before using it on
